@@ -34,10 +34,22 @@ if str(SCRIPTS_DIR) not in sys.path:
 import utils as lora_utils  # noqa: E402
 from models import LoRALinear  # noqa: E402
 
+DEFAULT_IDENTITY_FILE = Path(__file__).resolve().parent / "identity.md"
 SYSTEM_PROMPT = (
     "You are Ritul replying on Telegram. Match the sender's language "
     "(English or casual Hinglish) and keep replies natural, concise, and friendly."
 )
+
+
+def load_identity(identity_file: Optional[str]) -> str:
+    """Load system instructions from identity.md, falling back to SYSTEM_PROMPT."""
+    if identity_file:
+        path = Path(identity_file)
+        if path.is_file():
+            content = path.read_text(encoding="utf-8").strip()
+            if content:
+                return content
+    return SYSTEM_PROMPT
 
 # Optional grounding facts so the bot doesn't dodge personal questions.
 # Edit these to match your real preferences!
@@ -126,15 +138,51 @@ def disable_lora(lora_modules: List[LoRALinear]):
 
 
 STOPWORDS = {
-    "a", "an", "the", "is", "are", "am", "was", "were", "to", "of", "in", "on",
-    "at", "for", "and", "or", "but", "you", "your", "i", "my", "me", "we", "it",
-    "hai", "hoon", "ko", "ke", "ka", "ki", "se", "mein", "pe", "bhai", "bro",
+    "a", "an", "the", "is", "are", "am", "was", "were", "be", "been", "to",
+    "of", "in", "on", "at", "for", "and", "or", "but", "so", "if", "do", "does",
+    "did", "you", "your", "i", "my", "me", "we", "our", "it", "this", "that",
+    "hi", "hii", "hello", "hey", "heyy", "good", "morning", "afternoon",
+    "evening", "night", "gm", "gn", "ok", "okay", "sure", "yes", "no", "yeah",
+    "yep", "nah", "thanks", "thank", "lol", "haha", "hmm", "bye",
+    "hai", "hoon", "ho", "hain", "ko", "ke", "ka", "ki", "se", "mein", "pe",
+    "bhai", "bro", "yaar", "haan", "nahi", "kya",
 }
+GREETING_MESSAGES = {
+    "hi", "hii", "hello", "hey", "heyy", "hola", "namaste",
+    "good morning", "gm", "good afternoon", "good evening", "good night", "gn",
+    "whats up", "what's up", "wassup", "sup", "how are you", "how r u",
+    "kya haal", "kaisa hai", "kaise ho", "ok", "okay", "sure", "thanks",
+    "thank you", "lol", "haha", "cool", "nice", "bye",
+}
+MEMORY_QUERY_CUES = (
+    "remember", "about me", "what do you know", "my facts", "who am i",
+)
+
+
+def _normalize_token(word: str) -> str:
+    if len(word) > 3 and word.endswith("s") and not word.endswith("ss"):
+        return word[:-1]
+    return word
 
 
 def _keywords(text: str) -> set:
-    words = set(re.findall(r"[a-z0-9]+", text.lower()))
-    return words - STOPWORDS
+    words = {
+        _normalize_token(w)
+        for w in re.findall(r"[a-z0-9]+", text.lower())
+        if w not in STOPWORDS
+    }
+    return {w for w in words if w not in STOPWORDS}
+
+
+def should_retrieve_memory(text: str) -> bool:
+    """Skip memory retrieval for greetings, short chatter, and acknowledgements."""
+    cleaned = re.sub(r"[^\w\s?']", "", text.lower()).strip()
+    if not cleaned or cleaned in GREETING_MESSAGES:
+        return False
+    if any(cue in cleaned for cue in MEMORY_QUERY_CUES):
+        return True
+    kw = _keywords(cleaned)
+    return len(kw) >= 2 or ("?" in cleaned and len(kw) >= 1)
 
 
 class LongTermMemory:
@@ -198,18 +246,24 @@ class LongTermMemory:
     def retrieve_relevant(
         self, chat_id: int, query: str, top_k: int = 6
     ) -> List[str]:
-        """Return top-k facts ranked by keyword overlap, plus most recent facts."""
+        """Return top-k facts with actual keyword overlap (or recent on explicit recall)."""
         facts = self.data.get(str(chat_id), [])
         if not facts:
             return []
-        if len(facts) <= top_k:
-            return facts
+
+        lower = query.lower()
+        if any(cue in lower for cue in MEMORY_QUERY_CUES):
+            return facts[-top_k:]
 
         q_words = _keywords(query)
+        if not q_words:
+            return []
+
         scored = []
         for idx, fact in enumerate(facts):
             overlap = len(q_words & _keywords(fact))
-            scored.append((overlap, idx, fact))
+            if overlap > 0:
+                scored.append((overlap, idx, fact))
 
         # Highest keyword overlap first, ties broken by newest fact
         scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
@@ -245,8 +299,8 @@ def extract_fact(
     extraction_prompt = (
         "<s>[INST] Extract any permanent personal fact, preference, or plan shared "
         f"by {sender_name} in the message below. Write ONE short concise sentence "
-        "(under 20 words, third-person). If there is no durable personal info to "
-        "remember, reply with exactly: NONE\n\n"
+        "(under 20 words, third-person starting with 'The sender', never 'I' or 'my'). "
+        "If there is no durable personal info to remember, reply with exactly: NONE\n\n"
         f"Message: {message} [/INST]\n"
     )
     with disable_lora(lora_modules):
@@ -273,6 +327,7 @@ def build_prompt(
     incoming_text: str,
     facts: str = "",
     remembered_facts: Optional[List[str]] = None,
+    system_prompt: str = SYSTEM_PROMPT,
 ) -> str:
     """Format conversation history, saved memory, and latest message into [INST]."""
     lines: List[str] = []
@@ -292,10 +347,15 @@ def build_prompt(
     if remembered_facts:
         context_parts.extend(remembered_facts)
 
-    system_block = SYSTEM_PROMPT
+    system_block = system_prompt
     if context_parts:
         bullet_facts = "\n".join(f"- {f}" for f in context_parts)
-        system_block = f"{system_block}\nKnown facts:\n{bullet_facts}"
+        system_block = (
+            f"{system_block}\n"
+            "Saved facts about the sender (use ONLY if directly relevant to their message; "
+            "do NOT bring them up unprompted or claim them as your own):\n"
+            f"{bullet_facts}"
+        )
 
     return f"<s>[INST] {system_block}\n\n{chat_block} [/INST]\n"
 
@@ -498,6 +558,7 @@ def run_bot(args) -> None:
         )
 
     model, tokenizer, lora_modules = load_lora_model(args.model, args.adapter_file)
+    system_prompt = load_identity(args.identity_file)
     api = TelegramAPI(token)
     lt_memory = LongTermMemory(Path(args.memory_file))
 
@@ -546,8 +607,10 @@ def run_bot(args) -> None:
                     if extracted and lt_memory.add_fact(chat_id, extracted):
                         print(f"[chat={chat_id}] [memory saved] {extracted}")
 
-                relevant_facts = lt_memory.retrieve_relevant(
-                    chat_id, text, top_k=args.memory_k
+                relevant_facts = (
+                    lt_memory.retrieve_relevant(chat_id, text, top_k=args.memory_k)
+                    if should_retrieve_memory(text)
+                    else []
                 )
                 temp = choose_temperature(text)
                 prompt = build_prompt(
@@ -556,6 +619,7 @@ def run_bot(args) -> None:
                     text,
                     facts=args.facts,
                     remembered_facts=relevant_facts,
+                    system_prompt=system_prompt,
                 )
 
                 t0 = time.perf_counter()
@@ -607,6 +671,12 @@ def build_parser() -> argparse.ArgumentParser:
         type=str,
         default="telegram_adapters.npz",
         help="LoRA adapter .npz path (pass empty string '' to run base model).",
+    )
+    parser.add_argument(
+        "--identity-file",
+        type=str,
+        default=str(DEFAULT_IDENTITY_FILE),
+        help="Markdown/text file with bot identity & response rules.",
     )
     parser.add_argument(
         "--facts",
