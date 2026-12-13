@@ -1,2 +1,5 @@
 adapters.npz
+telegram_adapters.npz
+bot_memory.json
+.env
 mlx-env/
